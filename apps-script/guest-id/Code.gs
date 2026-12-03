@@ -157,12 +157,22 @@ function parseGuests(values) {
     guests.push({
       row: i + 1,
       name: name,
+      title: titled(name, values[i][m.gender]),
       phone: contactOf(i + 1, 0),
       ownPhone: /row/i.test(rawContact) ? '' : normalizePhone(rawContact),
       link: String(values[i][m.documentlink] || '').trim()
     });
   }
   return guests;
+}
+
+/** Adds Mr./Ms. from the Gender column; names without a gender stay as they are. */
+function titled(name, gender) {
+  var g = String(gender || '').trim().toLowerCase();
+  if (/^(mr|ms|mrs)\b/i.test(name)) return name;
+  if (g === 'male' || g === 'm') return 'Mr. ' + name;
+  if (g === 'female' || g === 'f') return 'Ms. ' + name;
+  return name;
 }
 
 function isTotalRow(row) {
@@ -369,15 +379,17 @@ function groupByPhone(guests) {
   guests.forEach(function (g) {
     if (!g.phone) return;
     if (!groups[g.phone]) {
-      groups[g.phone] = { phone: g.phone, contact: '', names: [] };
+      groups[g.phone] = { phone: g.phone, contact: null, names: [], titles: [] };
       order.push(g.phone);
     }
     groups[g.phone].names.push(g.name);
-    if (g.ownPhone === g.phone && !groups[g.phone].contact) groups[g.phone].contact = g.name;
+    groups[g.phone].titles.push(g.title);
+    if (g.ownPhone === g.phone && !groups[g.phone].contact) groups[g.phone].contact = g;
   });
   return order.map(function (p) {
     var grp = groups[p];
-    grp.contact = grp.contact || grp.names[0];
+    grp.greeting = grp.contact ? grp.contact.title : grp.titles[0];
+    grp.contact = grp.contact ? grp.contact.name : grp.names[0];
     return grp;
   });
 }
@@ -398,8 +410,8 @@ function buildOutbox() {
     var old = previous[phone];
     // A kept message still follows the current link if the upload key changes.
     var message = (old && String(old[3]).replace(/https:\/\/\S*\/id-upload\S*/g, link)) || MESSAGE_TEMPLATE
-      .replace('{name}', g.contact)
-      .replace('{names}', joinNames(g.names))
+      .replace('{name}', g.greeting)
+      .replace('{names}', joinNames(g.titles))
       .replace('{link}', link);
     var manual = '=HYPERLINK("https://wa.me/' + phone + '?text="&ENCODEURL(D' + (i + 2) +
       '),"Open chat")';
@@ -441,12 +453,18 @@ function readConfirmations() {
   ensureColumn(sheet, 'confirmedAt');
   var values = sheet.getDataRange().getValues();
   var m = headerMap(values[0]);
+  var guestValues = guestSheet().getDataRange().getValues();
+  var gm = headerMap(guestValues[0]);
+  var genders = {};
+  guestValues.slice(1).forEach(function (r) {
+    if (r[gm.documentlink]) genders[r[gm.documentlink]] = r[gm.gender];
+  });
   var groups = {};
   values.slice(1).forEach(function (r) {
     if (!r[m.id] || r[m.confirmedat]) return;
     var phone = internationalPhone(String(r[m.phone]));
     var group = groups[phone] || (groups[phone] = { phone: phone, ids: [], names: [] });
-    var name = (r[m.firstname] + ' ' + r[m.lastname]).trim();
+    var name = titled((r[m.firstname] + ' ' + r[m.lastname]).trim(), genders[r[m.fileurl]]);
     group.ids.push(r[m.id]);
     if (group.names.indexOf(name) === -1) group.names.push(name);
   });
