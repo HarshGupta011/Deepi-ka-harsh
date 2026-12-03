@@ -21,8 +21,17 @@ function newPerson(): Person {
   return { id: newId(), firstName: '', lastName: '', file: null, status: 'idle' };
 }
 
+// Tolerates a pasted country code or leading zero.
+function toLocalNumber(value: string, countryCode: string) {
+  let digits = value.replace(/\D/g, '');
+  if (digits.length > 10 && digits.startsWith(countryCode)) digits = digits.slice(countryCode.length);
+  if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return digits;
+}
+
 export default function IdUploadPage() {
   const [uploadKey, setUploadKey] = useState<string | null>(null);
+  const [countryCode, setCountryCode] = useState('91');
   const [phone, setPhone] = useState('');
   const [people, setPeople] = useState<Person[]>([]);
   const [busy, setBusy] = useState(false);
@@ -42,7 +51,8 @@ export default function IdUploadPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (phone.replace(/\D/g, '').length < 10) {
+    const localNumber = toLocalNumber(phone, countryCode);
+    if (localNumber.length !== 10) {
       setFormError('Please enter your 10-digit mobile number.');
       return;
     }
@@ -61,7 +71,7 @@ export default function IdUploadPage() {
           id: person.id,
           firstName: person.firstName.trim(),
           lastName: person.lastName.trim(),
-          phone,
+          phone: `+${countryCode}${localNumber}`,
           ...prepared,
         });
         update(person.id, { status: 'done' });
@@ -103,28 +113,47 @@ export default function IdUploadPage() {
             <form onSubmit={handleSubmit} noValidate className="space-y-6">
               <div className="text-sm space-y-2" style={{ color: '#5A5A5A' }}>
                 <p>
-                  <strong>What to upload:</strong> front of your Aadhaar card, or your passport photo
-                  page, or another government photo ID. One photo or PDF per person.
+                  <strong>What to upload:</strong> the front of your Aadhaar card, or the photo page
+                  of your passport. One photo or PDF per person.
                 </p>
                 <p className="flex gap-2">
                   <Lock className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                  Saved privately for Deepika &amp; Harsh, and used only for hotel check-in.
+                  Saved privately for Deepika &amp; Harsh and used only for hotel check-in. We delete
+                  our copy as soon as check-in is complete.
+                </p>
+                <p className="rounded-lg p-3" style={{ background: '#F6F2EA' }}>
+                  <strong>Prefer not to share it online?</strong> That&apos;s completely fine. Just
+                  show your Aadhaar or passport at the hotel reception when you arrive. Check-in may
+                  take a little longer if the desk is busy.
                 </p>
               </div>
 
-              <label className="block">
-                <span className="block mb-2 text-sm font-medium">Your mobile number</span>
-                <input
-                  type="tel"
-                  inputMode="tel"
-                  autoComplete="tel"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  disabled={busy}
-                  className="input-elegant w-full text-base"
-                  placeholder="10-digit number"
-                />
-              </label>
+              <div>
+                <label htmlFor="phone" className="block mb-2 text-sm font-medium">Your mobile number</label>
+                <div className="flex gap-2">
+                  <select
+                    aria-label="Country code"
+                    value={countryCode}
+                    onChange={(e) => setCountryCode(e.target.value)}
+                    disabled={busy}
+                    className="input-elegant text-base flex-shrink-0"
+                  >
+                    <option value="91">🇮🇳 +91</option>
+                    <option value="1">🇺🇸 +1</option>
+                  </select>
+                  <input
+                    id="phone"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel-national"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    disabled={busy}
+                    className="input-elegant w-full min-w-0 text-base"
+                    placeholder="10-digit number"
+                  />
+                </div>
+              </div>
 
               {people.map((person, index) => (
                 <fieldset

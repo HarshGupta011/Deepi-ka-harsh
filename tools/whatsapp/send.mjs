@@ -4,6 +4,8 @@
  *   npm run preview                 list what would be sent (default)
  *   npm run test -- 98XXXXXXXX      send the first pending message to one number
  *   npm run send                    send all pending messages
+ *   npm run confirm-preview         list "ID received" confirmations
+ *   npm run confirm                 send those confirmations
  *
  * Uses WhatsApp Web automation, which is against WhatsApp's terms; the random
  * delays lower, but don't remove, the chance of the number being restricted.
@@ -66,11 +68,72 @@ async function send(client, phone, message) {
   return true;
 }
 
+// Asks first, then sends one message at a time with random gaps.
+async function sendAll(items, { onSent, onMissing }) {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await rl.question(`Send ${items.length} WhatsApp messages from your number? Type SEND: `);
+  rl.close();
+  if (answer.trim() !== 'SEND') return console.log('Cancelled.');
+
+  const client = await connect();
+  let failures = 0;
+  for (const [i, item] of items.entries()) {
+    const label = `[${i + 1}/${items.length}] ${item.name || ''} ${item.phone}`;
+    try {
+      if (await send(client, item.phone, item.message)) {
+        await onSent(item);
+        console.log(`${label}: sent`);
+      } else {
+        await onMissing(item);
+        console.log(`${label}: not on WhatsApp`);
+      }
+      failures = 0;
+    } catch (err) {
+      console.error(`${label}: failed (${err.message})`);
+      if (++failures >= MAX_CONSECUTIVE_FAILURES) {
+        console.error('Stopping after repeated failures. Run again later to resume.');
+        break;
+      }
+    }
+    if (i < items.length - 1) await sleep(MIN_DELAY_S + Math.random() * (MAX_DELAY_S - MIN_DELAY_S));
+  }
+  await sleep(5); // let the last message leave before closing the browser
+  await client.destroy();
+}
+
+async function confirm(shouldSend) {
+  const { rows } = await callSheet({ action: 'confirmations' });
+  const done = sentLocally();
+  const pending = rows.filter((r) => !r.ids.every((id) => done.has(`confirm:${id}`)));
+  console.log(`${pending.length} confirmations pending.`);
+  if (!pending.length) return;
+
+  if (!shouldSend) {
+    for (const r of pending) console.log(`\n${r.phone}\n${r.message}`);
+    console.log('\nPreview only. Nothing was sent.');
+    return;
+  }
+
+  await sendAll(pending, {
+    onSent: async (r) => {
+      appendFileSync(SENT_LOG, r.ids.map((id) => `confirm:${id}\n`).join(''));
+      try {
+        await callSheet({ action: 'markConfirmed', ids: r.ids });
+      } catch (err) {
+        console.warn(`  could not update the sheet for ${r.phone}: ${err.message}`);
+      }
+    },
+    onMissing: async () => {},
+  });
+}
+
 async function main() {
   if (!SCRIPT_URL || !ADMIN_TOKEN) {
     throw new Error('Set SCRIPT_URL and ADMIN_TOKEN in tools/whatsapp/.env (see .env.example).');
   }
   const [mode, testNumber] = process.argv.slice(2);
+  if (mode === '--confirm' || mode === '--confirm-preview') return confirm(mode === '--confirm');
+
   const { rows } = await callSheet({ action: 'outbox' });
   const done = sentLocally();
   const pending = rows.filter((r) => r.phone && r.message && !r.status && !done.has(r.phone));
@@ -95,36 +158,13 @@ async function main() {
     return;
   }
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await rl.question(`Send ${pending.length} WhatsApp messages from your number? Type SEND: `);
-  rl.close();
-  if (answer.trim() !== 'SEND') return console.log('Cancelled.');
-
-  const client = await connect();
-  let failures = 0;
-  for (const [i, r] of pending.entries()) {
-    const label = `[${i + 1}/${pending.length}] ${r.name} ${r.phone}`;
-    try {
-      if (await send(client, r.phone, r.message)) {
-        appendFileSync(SENT_LOG, `${r.phone}\n`);
-        await markSent(r.phone, 'Sent');
-        console.log(`${label}: sent`);
-      } else {
-        await markSent(r.phone, 'Not on WhatsApp');
-        console.log(`${label}: not on WhatsApp`);
-      }
-      failures = 0;
-    } catch (err) {
-      console.error(`${label}: failed (${err.message})`);
-      if (++failures >= MAX_CONSECUTIVE_FAILURES) {
-        console.error('Stopping after repeated failures. Run again later to resume.');
-        break;
-      }
-    }
-    if (i < pending.length - 1) await sleep(MIN_DELAY_S + Math.random() * (MAX_DELAY_S - MIN_DELAY_S));
-  }
-  await sleep(5); // let the last message leave before closing the browser
-  await client.destroy();
+  await sendAll(pending, {
+    onSent: async (r) => {
+      appendFileSync(SENT_LOG, `${r.phone}\n`);
+      await markSent(r.phone, 'Sent');
+    },
+    onMissing: (r) => markSent(r.phone, 'Not on WhatsApp'),
+  });
 }
 
 main().catch((err) => {

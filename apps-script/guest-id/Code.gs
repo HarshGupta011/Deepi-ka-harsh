@@ -24,8 +24,13 @@ var MAX_UPLOADS = 500;
 
 var MESSAGE_TEMPLATE =
   'Hi {name}! For a smooth hotel check-in at Deepika & Harsh\'s wedding, please upload ' +
-  'a government photo ID (front of Aadhaar, or passport photo page) for {names} here: ' +
-  '{link}\n\nThank you!';
+  'the Aadhaar (front) or passport (photo page) for {names} here: {link}\n\n' +
+  'We delete our copy as soon as check-in is complete. If you would rather not share it ' +
+  'online, you can show it at the hotel reception instead.\n\nThank you!';
+
+var CONFIRMATION_TEMPLATE =
+  'Thank you! We have received the ID for {names}. We will delete our copy as soon as ' +
+  'check-in is complete.\n\n- Deepika & Harsh';
 
 var UPLOADS_HEADER = ['id', 'time', 'firstName', 'lastName', 'phone', 'fileUrl', 'match'];
 var OUTBOX_HEADER = ['Phone', 'Name', 'Covers', 'Message', 'Status', 'Sent At', 'Manual Send'];
@@ -166,7 +171,7 @@ function isTotalRow(row) {
 
 /**
  * Picks the sheet row for an upload, or none when it isn't safe to guess.
- * `owners` maps a file URL to the full name it was uploaded under, so two people
+ * `owners` maps a file URL to who uploaded it ({ name, phone }), so two people
  * sharing a first name and a phone number can't overwrite each other.
  */
 function matchGuest(guests, first, last, phone, owners) {
@@ -178,14 +183,19 @@ function matchGuest(guests, first, last, phone, owners) {
   }
 
   function takenByOther(g) {
-    return Boolean(g.link && owners[g.link] && owners[g.link] !== full);
+    return Boolean(g.link && owners[g.link] && owners[g.link].name !== full);
   }
 
   var byPhone = candidates.filter(function (g) { return g.phone && g.phone === phone; });
   if (byPhone.length === 1 && !takenByOther(byPhone[0])) {
     return { guest: byPhone[0], type: 'name+phone', candidates: candidates };
   }
-  if (!byPhone.length && candidates.length === 1 && !candidates[0].link) {
+  // A name-only match may be replaced by the same person uploading it again.
+  function isRepeat(g) {
+    var o = owners[g.link];
+    return Boolean(o && o.name === full && o.phone === phone);
+  }
+  if (!byPhone.length && candidates.length === 1 && (!candidates[0].link || isRepeat(candidates[0]))) {
     return { guest: candidates[0], type: 'name-only', candidates: candidates };
   }
   return { guest: null, type: 'new-row', candidates: candidates };
@@ -221,6 +231,13 @@ function doPost(e) {
         return respond({ ok: false, error: 'bad_token' });
       }
       return respond(data.action === 'outbox' ? readOutbox() : markSent(data.phone, data.status));
+    }
+
+    if (data.action === 'confirmations' || data.action === 'markConfirmed') {
+      if (!data.token || data.token !== props.getProperty('adminToken')) {
+        return respond({ ok: false, error: 'bad_token' });
+      }
+      return respond(data.action === 'confirmations' ? readConfirmations() : markConfirmed(data.ids));
     }
 
     if (data.action !== 'upload') return respond({ ok: false, error: 'invalid' });
@@ -299,7 +316,9 @@ function recordInGuestList(first, last, phone, url, log) {
   var m = headerMap(values[0]);
 
   var owners = {};
-  log.forEach(function (r) { owners[r[5]] = normalizeName(r[2] + ' ' + r[3]); });
+  log.forEach(function (r) {
+    owners[r[5]] = { name: normalizeName(r[2] + ' ' + r[3]), phone: normalizePhone(r[4]) };
+  });
 
   var result = matchGuest(parseGuests(values), first, last, phone, owners);
   var fullName = first + ' ' + last;
@@ -316,7 +335,8 @@ function recordInGuestList(first, last, phone, url, log) {
 
   var newRow = values[0].map(function () { return ''; });
   newRow[m.guestname] = safeCell(fullName);
-  newRow[m.contactno] = phone;
+  // Foreign numbers keep their + so they are not mistaken for Indian ones.
+  newRow[m.contactno] = phone.length > 10 ? safeCell('+' + phone) : phone;
   newRow[m.documentlink] = url;
   newRow[m.remarks] = result.candidates.length
     ? 'Added by upload. Possible duplicate of row ' +
@@ -376,7 +396,8 @@ function buildOutbox() {
   var rows = groupByPhone(parseGuests(guestSheet().getDataRange().getValues())).map(function (g, i) {
     var phone = internationalPhone(g.phone);
     var old = previous[phone];
-    var message = (old && old[3]) || MESSAGE_TEMPLATE
+    // A kept message still follows the current link if the upload key changes.
+    var message = (old && String(old[3]).replace(/https:\/\/\S*\/id-upload\S*/g, link)) || MESSAGE_TEMPLATE
       .replace('{name}', g.contact)
       .replace('{names}', joinNames(g.names))
       .replace('{link}', link);
@@ -410,4 +431,43 @@ function markSent(phone, status) {
     }
   }
   return { ok: false, error: 'not_found' };
+}
+
+// ------------------------------------------------------------- confirmations
+
+/** Uploads not yet acknowledged, one message per uploader's phone number. */
+function readConfirmations() {
+  var sheet = getOrCreateSheet(UPLOADS_SHEET, UPLOADS_HEADER);
+  ensureColumn(sheet, 'confirmedAt');
+  var values = sheet.getDataRange().getValues();
+  var m = headerMap(values[0]);
+  var groups = {};
+  values.slice(1).forEach(function (r) {
+    if (!r[m.id] || r[m.confirmedat]) return;
+    var phone = internationalPhone(String(r[m.phone]));
+    var group = groups[phone] || (groups[phone] = { phone: phone, ids: [], names: [] });
+    var name = (r[m.firstname] + ' ' + r[m.lastname]).trim();
+    group.ids.push(r[m.id]);
+    if (group.names.indexOf(name) === -1) group.names.push(name);
+  });
+  return {
+    ok: true,
+    rows: Object.keys(groups).map(function (phone) {
+      var g = groups[phone];
+      return { phone: phone, ids: g.ids, message: CONFIRMATION_TEMPLATE.replace('{names}', joinNames(g.names)) };
+    })
+  };
+}
+
+function markConfirmed(ids) {
+  var sheet = getOrCreateSheet(UPLOADS_SHEET, UPLOADS_HEADER);
+  ensureColumn(sheet, 'confirmedAt');
+  var values = sheet.getDataRange().getValues();
+  var m = headerMap(values[0]);
+  for (var i = 1; i < values.length; i++) {
+    if ((ids || []).indexOf(values[i][m.id]) !== -1) {
+      sheet.getRange(i + 1, m.confirmedat + 1).setValue(new Date().toISOString());
+    }
+  }
+  return { ok: true };
 }

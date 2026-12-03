@@ -5,7 +5,9 @@
   "scripts": {
     "preview": "node --env-file=.env send.mjs",
     "test": "node --env-file=.env send.mjs --test",
-    "send": "node --env-file=.env send.mjs --send"
+    "send": "node --env-file=.env send.mjs --send",
+    "confirm-preview": "node --env-file=.env send.mjs --confirm-preview",
+    "confirm": "node --env-file=.env send.mjs --confirm"
   },
   "dependencies": {
     "qrcode-terminal": "^0.12.0",
