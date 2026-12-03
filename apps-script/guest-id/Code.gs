@@ -1,0 +1,413 @@
+/**
+ * Guest ID collection + WhatsApp outbox for the hotel check-in.
+ *
+ * THIS FILE IS VERSION CONTROL ONLY. It belongs to the Apps Script project bound
+ * to the GUEST LIST sheet (not the RSVP sheet). To set up: Extensions > Apps
+ * Script in that sheet, paste this file over Code.gs, run `setup` once, then
+ * Deploy > New deployment > Web app (execute as: Me, access: Anyone). Later
+ * changes: Deploy > Manage deployments > edit > New version (keeps the URL).
+ *
+ * Tabs:
+ *  - "Guest List": the guest sheet. Used headers: Side, Guest Name, Contact No.,
+ *    Document Link, Remarks.
+ *  - "Uploads": log of every upload.
+ *  - "WhatsApp": one row per phone number, read by tools/whatsapp/send.mjs.
+ */
+
+var GUEST_SHEET = 'Guest List';
+var UPLOADS_SHEET = 'Uploads';
+var OUTBOX_SHEET = 'WhatsApp';
+var FOLDER_NAME = 'Wedding Guest IDs';
+var PAGE_URL = 'https://deepi-ka-harsh.vercel.app/id-upload';
+var MAX_BYTES = 8 * 1024 * 1024;
+var MAX_UPLOADS = 500;
+
+var MESSAGE_TEMPLATE =
+  'Hi {name}! For a smooth hotel check-in at Deepika & Harsh\'s wedding, please upload ' +
+  'a government photo ID (front of Aadhaar, or passport photo page) for {names} here: ' +
+  '{link}\n\nThank you!';
+
+var UPLOADS_HEADER = ['id', 'time', 'firstName', 'lastName', 'phone', 'fileUrl', 'match'];
+var OUTBOX_HEADER = ['Phone', 'Name', 'Covers', 'Message', 'Status', 'Sent At', 'Manual Send'];
+
+var FILE_TYPES = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'application/pdf': 'pdf'
+};
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Guest IDs')
+    .addItem('Build WhatsApp list', 'buildOutbox')
+    .addToUi();
+}
+
+/** Run once from the editor. Safe to re-run: existing folder and keys are kept. */
+function setup() {
+  var props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('folderId')) {
+    props.setProperty('folderId', DriveApp.createFolder(FOLDER_NAME).getId());
+  }
+  if (!props.getProperty('uploadKey')) props.setProperty('uploadKey', randomKey(12));
+  if (!props.getProperty('adminToken')) props.setProperty('adminToken', randomKey(32));
+
+  ensureColumn(guestSheet(), 'Remarks');
+  getOrCreateSheet(UPLOADS_SHEET, UPLOADS_HEADER);
+  buildOutbox();
+
+  console.log('Drive folder: ' + DriveApp.getFolderById(props.getProperty('folderId')).getUrl());
+  console.log('Guest link:   ' + guestLink());
+  console.log('Admin token (for tools/whatsapp/.env): ' + props.getProperty('adminToken'));
+}
+
+function randomKey(length) {
+  return Utilities.getUuid().replace(/-/g, '').slice(0, length);
+}
+
+function guestLink() {
+  return PAGE_URL + '?k=' + PropertiesService.getScriptProperties().getProperty('uploadKey');
+}
+
+// ---------------------------------------------------------------- sheet helpers
+
+function headerKey(h) {
+  return String(h == null ? '' : h).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function headerMap(header) {
+  var m = {};
+  for (var i = 0; i < header.length; i++) m[headerKey(header[i])] = i;
+  return m;
+}
+
+function guestSheet() {
+  var s = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(GUEST_SHEET);
+  if (!s) throw new Error('Tab "' + GUEST_SHEET + '" not found');
+  return s;
+}
+
+function getOrCreateSheet(name, header) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var s = ss.getSheetByName(name);
+  if (!s) {
+    s = ss.insertSheet(name);
+    s.appendRow(header);
+  }
+  return s;
+}
+
+function ensureColumn(sheet, title) {
+  var header = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  if (!headerMap(header).hasOwnProperty(headerKey(title))) {
+    sheet.getRange(1, header.length + 1).setValue(title);
+  }
+}
+
+// Stops user-supplied text being evaluated as a formula.
+function safeCell(s) {
+  s = String(s == null ? '' : s);
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
+// ------------------------------------------------------------------- matching
+
+function normalizeName(s) {
+  return String(s == null ? '' : s)
+    .normalize('NFKD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+/** Last 10 digits for Indian numbers; the full digit string for foreign ones. */
+function normalizePhone(s) {
+  var raw = String(s == null ? '' : s).trim();
+  var d = raw.replace(/\D/g, '');
+  if (d.length < 10) return '';
+  if (d.length === 12 && d.indexOf('91') === 0) return d.slice(2);
+  if (d.length === 11 && d.charAt(0) === '0') return d.slice(1);
+  return d;
+}
+
+/**
+ * Parses the guest tab. `row` is the 1-based sheet row. A contact of
+ * "Collect from Row N" resolves to row N's number.
+ */
+function parseGuests(values) {
+  var m = headerMap(values[0]);
+  var guests = [];
+  function contactOf(rowNumber, depth) {
+    var r = values[rowNumber - 1];
+    if (!r || depth > 5) return '';
+    var raw = String(r[m.contactno] == null ? '' : r[m.contactno]);
+    var ref = raw.match(/row\D*(\d+)/i);
+    return ref ? contactOf(Number(ref[1]), depth + 1) : normalizePhone(raw);
+  }
+  for (var i = 1; i < values.length; i++) {
+    var name = String(values[i][m.guestname] || '').trim();
+    if (!name || isTotalRow(values[i])) continue;
+    var rawContact = String(values[i][m.contactno] == null ? '' : values[i][m.contactno]);
+    guests.push({
+      row: i + 1,
+      name: name,
+      phone: contactOf(i + 1, 0),
+      ownPhone: /row/i.test(rawContact) ? '' : normalizePhone(rawContact),
+      link: String(values[i][m.documentlink] || '').trim()
+    });
+  }
+  return guests;
+}
+
+function isTotalRow(row) {
+  return /^\s*total/i.test(String(row[0] || ''));
+}
+
+/**
+ * Picks the sheet row for an upload, or none when it isn't safe to guess.
+ * `owners` maps a file URL to the full name it was uploaded under, so two people
+ * sharing a first name and a phone number can't overwrite each other.
+ */
+function matchGuest(guests, first, last, phone, owners) {
+  var full = normalizeName(first + ' ' + last);
+  var candidates = guests.filter(function (g) { return normalizeName(g.name) === full; });
+  if (!candidates.length) {
+    var f = normalizeName(first);
+    candidates = guests.filter(function (g) { return normalizeName(g.name) === f; });
+  }
+
+  function takenByOther(g) {
+    return Boolean(g.link && owners[g.link] && owners[g.link] !== full);
+  }
+
+  var byPhone = candidates.filter(function (g) { return g.phone && g.phone === phone; });
+  if (byPhone.length === 1 && !takenByOther(byPhone[0])) {
+    return { guest: byPhone[0], type: 'name+phone', candidates: candidates };
+  }
+  if (!byPhone.length && candidates.length === 1 && !candidates[0].link) {
+    return { guest: candidates[0], type: 'name-only', candidates: candidates };
+  }
+  return { guest: null, type: 'new-row', candidates: candidates };
+}
+
+// ------------------------------------------------------------------ web app
+
+function respond(obj, callback) {
+  var json = JSON.stringify(obj);
+  if (callback && /^[A-Za-z_$][\w$]*$/.test(callback)) {
+    return ContentService.createTextOutput(callback + '(' + json + ');')
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+  return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Public read: only says whether a submission id was saved. Never returns guest data. */
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  if (p.action === 'status' && p.id) {
+    return respond({ ok: true, saved: findUpload(p.id) }, p.callback);
+  }
+  return respond({ ok: true }, p.callback);
+}
+
+function doPost(e) {
+  try {
+    var data = JSON.parse(e.postData.contents);
+    var props = PropertiesService.getScriptProperties();
+
+    if (data.action === 'outbox' || data.action === 'markSent') {
+      if (!data.token || data.token !== props.getProperty('adminToken')) {
+        return respond({ ok: false, error: 'bad_token' });
+      }
+      return respond(data.action === 'outbox' ? readOutbox() : markSent(data.phone, data.status));
+    }
+
+    if (data.action !== 'upload') return respond({ ok: false, error: 'invalid' });
+    if (!data.key || data.key !== props.getProperty('uploadKey')) {
+      return respond({ ok: false, error: 'bad_key' });
+    }
+
+    var lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      return respond(saveUpload(data, props.getProperty('folderId')));
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    console.log('doPost failed: ' + err);
+    return respond({ ok: false, error: 'server' });
+  }
+}
+
+function uploadRows() {
+  var s = getOrCreateSheet(UPLOADS_SHEET, UPLOADS_HEADER);
+  return s.getDataRange().getValues().slice(1);
+}
+
+function findUpload(id) {
+  return uploadRows().some(function (r) { return r[0] === id; });
+}
+
+function saveUpload(data, folderId) {
+  var id = String(data.id || '');
+  var first = String(data.firstName || '').trim().slice(0, 60);
+  var last = String(data.lastName || '').trim().slice(0, 60);
+  var phone = normalizePhone(data.phone);
+  if (!/^[\w-]{8,64}$/.test(id) || !first || !last || !phone) return { ok: false, error: 'invalid' };
+
+  var ext = FILE_TYPES[data.mimeType];
+  if (!ext) return { ok: false, error: 'bad_type' };
+  var base64 = String(data.data || '');
+  if (!base64) return { ok: false, error: 'invalid' };
+  if (base64.length * 0.75 > MAX_BYTES) return { ok: false, error: 'too_large' };
+
+  var log = uploadRows();
+  if (log.some(function (r) { return r[0] === id; })) return { ok: true }; // retry of a saved upload
+  if (log.length >= MAX_UPLOADS) return { ok: false, error: 'server' };
+
+  var folder = DriveApp.getFolderById(folderId);
+  var fileName = uniqueFileName(folder, fileSlug(first, last), ext);
+  var file = folder.createFile(
+    Utilities.newBlob(Utilities.base64Decode(base64), data.mimeType, fileName));
+  var url = file.getUrl();
+
+  var match = recordInGuestList(first, last, phone, url, log);
+  getOrCreateSheet(UPLOADS_SHEET, UPLOADS_HEADER).appendRow(
+    [id, new Date().toISOString(), safeCell(first), safeCell(last), phone, url, match]);
+  return { ok: true };
+}
+
+function fileSlug(first, last) {
+  var slug = normalizeName(first + ' ' + last)
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'guest';
+}
+
+function uniqueFileName(folder, slug, ext) {
+  var name = slug + '.' + ext;
+  for (var n = 2; folder.getFilesByName(name).hasNext(); n++) name = slug + '-' + n + '.' + ext;
+  return name;
+}
+
+function recordInGuestList(first, last, phone, url, log) {
+  var sheet = guestSheet();
+  ensureColumn(sheet, 'Remarks');
+  var values = sheet.getDataRange().getValues();
+  var m = headerMap(values[0]);
+
+  var owners = {};
+  log.forEach(function (r) { owners[r[5]] = normalizeName(r[2] + ' ' + r[3]); });
+
+  var result = matchGuest(parseGuests(values), first, last, phone, owners);
+  var fullName = first + ' ' + last;
+
+  if (result.guest) {
+    var row = result.guest.row;
+    sheet.getRange(row, m.documentlink + 1).setValue(url);
+    if (result.type === 'name-only') {
+      sheet.getRange(row, m.remarks + 1).setValue(safeCell(
+        'Name-only match, verify: uploaded as ' + fullName + ' from ' + phone));
+    }
+    return result.type + ' (row ' + row + ')';
+  }
+
+  var newRow = values[0].map(function () { return ''; });
+  newRow[m.guestname] = safeCell(fullName);
+  newRow[m.contactno] = phone;
+  newRow[m.documentlink] = url;
+  newRow[m.remarks] = result.candidates.length
+    ? 'Added by upload. Possible duplicate of row ' +
+      result.candidates.map(function (g) { return g.row; }).join(', ')
+    : 'Added by upload';
+
+  var target = values.length + 1;
+  for (var i = 1; i < values.length; i++) {
+    if (isTotalRow(values[i])) {
+      target = i + 1;
+      break;
+    }
+  }
+  if (target <= values.length) sheet.insertRowBefore(target);
+  sheet.getRange(target, 1, 1, newRow.length).setValues([newRow]);
+  return result.type + ' (row ' + target + ')';
+}
+
+// ------------------------------------------------------------------ WhatsApp
+
+function joinNames(names) {
+  if (names.length < 2) return names.join('');
+  return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+
+/** One entry per phone number, covering everyone whose contact resolves to it. */
+function groupByPhone(guests) {
+  var groups = {};
+  var order = [];
+  guests.forEach(function (g) {
+    if (!g.phone) return;
+    if (!groups[g.phone]) {
+      groups[g.phone] = { phone: g.phone, contact: '', names: [] };
+      order.push(g.phone);
+    }
+    groups[g.phone].names.push(g.name);
+    if (g.ownPhone === g.phone && !groups[g.phone].contact) groups[g.phone].contact = g.name;
+  });
+  return order.map(function (p) {
+    var grp = groups[p];
+    grp.contact = grp.contact || grp.names[0];
+    return grp;
+  });
+}
+
+function internationalPhone(phone) {
+  return phone.length === 10 ? '91' + phone : phone;
+}
+
+/** Rebuilds the WhatsApp tab. Edited messages and sent statuses are kept. */
+function buildOutbox() {
+  var sheet = getOrCreateSheet(OUTBOX_SHEET, OUTBOX_HEADER);
+  var previous = {};
+  sheet.getDataRange().getValues().slice(1).forEach(function (r) { previous[String(r[0])] = r; });
+
+  var link = guestLink();
+  var rows = groupByPhone(parseGuests(guestSheet().getDataRange().getValues())).map(function (g, i) {
+    var phone = internationalPhone(g.phone);
+    var old = previous[phone];
+    var message = (old && old[3]) || MESSAGE_TEMPLATE
+      .replace('{name}', g.contact)
+      .replace('{names}', joinNames(g.names))
+      .replace('{link}', link);
+    var manual = '=HYPERLINK("https://wa.me/' + phone + '?text="&ENCODEURL(D' + (i + 2) +
+      '),"Open chat")';
+    return [phone, g.contact, g.names.join(', '), message,
+            old ? old[4] : '', old ? old[5] : '', manual];
+  });
+
+  sheet.clearContents();
+  sheet.getRange('A:A').setNumberFormat('@');
+  sheet.getRange(1, 1, 1, OUTBOX_HEADER.length).setValues([OUTBOX_HEADER]);
+  if (rows.length) sheet.getRange(2, 1, rows.length, OUTBOX_HEADER.length).setValues(rows);
+}
+
+function readOutbox() {
+  var sheet = getOrCreateSheet(OUTBOX_SHEET, OUTBOX_HEADER);
+  var rows = sheet.getDataRange().getValues().slice(1).map(function (r) {
+    return { phone: String(r[0]), name: r[1], covers: r[2], message: r[3], status: r[4] };
+  });
+  return { ok: true, rows: rows };
+}
+
+function markSent(phone, status) {
+  var sheet = getOrCreateSheet(OUTBOX_SHEET, OUTBOX_HEADER);
+  var values = sheet.getDataRange().getValues();
+  for (var i = 1; i < values.length; i++) {
+    if (String(values[i][0]) === String(phone)) {
+      sheet.getRange(i + 1, 5, 1, 2).setValues([[safeCell(status), new Date().toISOString()]]);
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: 'not_found' };
+}

@@ -39,3 +39,9 @@ Thumbs.db
 
 # Testing
 coverage/
+
+# WhatsApp sender session and send log
+tools/whatsapp/.wwebjs_auth/
+tools/whatsapp/.wwebjs_cache/
+.wwebjs_cache/
+tools/whatsapp/sent.log

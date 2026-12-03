@@ -1,0 +1,14 @@
+{
+  "name": "guest-whatsapp-sender",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "preview": "node --env-file=.env send.mjs",
+    "test": "node --env-file=.env send.mjs --test",
+    "send": "node --env-file=.env send.mjs --send"
+  },
+  "dependencies": {
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.34.8"
+  }
+}
