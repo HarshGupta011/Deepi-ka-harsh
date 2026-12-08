@@ -19,28 +19,12 @@ import {
 
 const kolkataHotels = [
   {
-    name: 'Stadel (at the venue)',
+    name: 'Senses Hotel',
     description:
-      'On-site rooms - available from 10:00 AM December 12th to 9:00 AM December 14th. They’re limited - RSVP early so we can hold one for you.',
-    distance: 'At the venue · on us',
+      'All guests are staying here on December 12th and 13th, and the Mehendi celebrations take place here too.',
+    distance: 'Kolkata · where everyone stays',
     price: '',
-    url: 'https://maps.google.com/?q=Stadel+Salt+Lake+Stadium+Kolkata',
-  },
-  {
-    name: 'JW Marriott Kolkata',
-    description:
-      'Polished five-star comfort in the heart of the city.',
-    distance: 'Close to venue',
-    price: '$$$',
-    url: 'https://www.marriott.com/en-us/hotels/ccujw-jw-marriott-hotel-kolkata/overview/',
-  },
-  {
-    name: 'ITC Royal Bengal',
-    description:
-      'Grand luxury and classic Kolkata hospitality',
-    distance: 'Close to venue',
-    price: '$$$',
-    url: 'https://www.itchotels.com/in/en/itcroyalbengal-kolkata',
+    url: 'https://maps.google.com/?q=Senses+Hotel+Kolkata',
   },
 ];
 
@@ -368,7 +352,7 @@ export default function TravelPage() {
               Where to Stay
             </h2>
             <p style={{ color: '#6B6B6B' }}>
-              On-site rooms and a few hand-picked options.
+              Everyone in Kolkata stays together at Senses Hotel, plus a few hand-picked options in Bangalore.
             </p>
             <ElegantDivider variant="simple" className="mt-6 max-w-xs mx-auto" />
           </div>
